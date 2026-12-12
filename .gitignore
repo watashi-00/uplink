@@ -1,0 +1,21 @@
+# Build output
+/bin/
+/uplink
+/uplink.exe
+/dist/
+
+# Local reports and captured output
+/report*.json
+/plain-test.txt
+/progress-test.txt
+
+# Go
+*.test
+*.out
+coverage.txt
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

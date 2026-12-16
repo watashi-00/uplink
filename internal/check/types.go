@@ -61,6 +61,7 @@ func (s Status) Label() string {
 // Check identifiers, in execution order.
 const (
 	CheckLink        = "link"
+	CheckWiFi        = "wifi"
 	CheckDNS         = "dns"
 	CheckLatency     = "latency"
 	CheckTCP         = "tcp"
@@ -70,6 +71,7 @@ const (
 	CheckDownload    = "download"
 	CheckUpload      = "upload"
 	CheckBufferbloat = "bufferbloat"
+	CheckStability   = "stability"
 )
 
 // Def describes a check shown in the UI.
@@ -84,8 +86,9 @@ type Def struct {
 // Definitions is the canonical list and order of all checks.
 var Definitions = []Def{
 	{CheckLink, "Local link", "Link", "Interface, local address and default gateway", 0},
+	{CheckWiFi, "Wi-Fi link", "Link", "Band, channel, signal, rate and access point", 0},
 	{CheckDNS, "DNS resolution", "Names", "Resolver speed, reliability and best server", 15},
-	{CheckLatency, "Latency & jitter", "Quality", "Round-trip samples, packet loss and stability", 20},
+	{CheckLatency, "Latency & jitter", "Quality", "TCP round trips, gateway quality, loss and stability", 20},
 	{CheckTCP, "TCP reachability", "Network", "Handshakes with major providers on port 443", 15},
 	{CheckTLS, "TLS handshake", "Transport", "Certificate chain and encrypted handshake", 10},
 	{CheckWeb, "HTTP & portal", "Web", "End-to-end request, public IP and captive portal", 10},
@@ -93,6 +96,7 @@ var Definitions = []Def{
 	{CheckDownload, "Download", "Speed", "Sustained download throughput and time to first byte", 15},
 	{CheckUpload, "Upload", "Speed", "Sustained upload throughput", 10},
 	{CheckBufferbloat, "Bufferbloat", "Quality", "Latency increase while the link is saturated", 5},
+	{CheckStability, "Link stability", "Stability", "Band switches, roaming, adapter errors and WLAN events", 0},
 }
 
 // Definition returns the definition for an ID.
@@ -156,40 +160,135 @@ type HostInfo struct {
 
 // NetworkInfo is discovered during the run and can be enriched by checks.
 type NetworkInfo struct {
-	Interface string `json:"interface,omitempty"`
-	LocalIP   string `json:"local_ip,omitempty"`
-	Gateway   string `json:"gateway,omitempty"`
-	MTU       int    `json:"mtu,omitempty"`
-	PublicIP  string `json:"public_ip,omitempty"`
-	Country   string `json:"country,omitempty"`
-	Colo      string `json:"colo,omitempty"`
-	IPv6      bool   `json:"ipv6"`
+	Interface string    `json:"interface,omitempty"`
+	LocalIP   string    `json:"local_ip,omitempty"`
+	Gateway   string    `json:"gateway,omitempty"`
+	MTU       int       `json:"mtu,omitempty"`
+	PublicIP  string    `json:"public_ip,omitempty"`
+	Country   string    `json:"country,omitempty"`
+	Colo      string    `json:"colo,omitempty"`
+	IPv6      bool      `json:"ipv6"`
+	WiFi      *WiFiInfo `json:"wifi,omitempty"`
 }
+
+// WiFiInfo describes the active wireless link. It is nil on wired links.
+type WiFiInfo struct {
+	SSID       string  `json:"ssid,omitempty"`
+	BSSID      string  `json:"bssid,omitempty"`
+	State      string  `json:"state,omitempty"`
+	Band       string  `json:"band,omitempty"`
+	Channel    int     `json:"channel,omitempty"`
+	WidthMHz   int     `json:"channel_width_mhz,omitempty"`
+	RSSI       int     `json:"rssi_dbm,omitempty"`
+	SignalPct  int     `json:"signal_pct,omitempty"`
+	Noise      int     `json:"noise_dbm,omitempty"`
+	SNR        int     `json:"snr_db,omitempty"`
+	PHYRate    float64 `json:"phy_rate_mbps,omitempty"`
+	TxRate     float64 `json:"tx_rate_mbps,omitempty"`
+	Security   string  `json:"security,omitempty"`
+	Driver     string  `json:"driver,omitempty"`
+	Neighbors  int     `json:"neighbors,omitempty"`
+	Congestion int     `json:"congested_neighbors,omitempty"`
+	Default    bool    `json:"default_route"`
+}
+
+// Quality returns a short human label for the RSSI.
+func (w *WiFiInfo) Quality() string {
+	switch {
+	case w == nil:
+		return "unknown"
+	case w.RSSI >= -50:
+		return "excellent"
+	case w.RSSI >= -60:
+		return "good"
+	case w.RSSI >= -67:
+		return "fair"
+	case w.RSSI >= -75:
+		return "weak"
+	default:
+		return "poor"
+	}
+}
+
+// GatewayInfo is the measured health of the first hop.
+type GatewayInfo struct {
+	Address string `json:"address"`
+	Source  string `json:"source"`
+	Stats   Stats  `json:"stats"`
+}
+
+// LinkEvent records a change in the wireless link observed during the run.
+type LinkEvent struct {
+	AtMS int64  `json:"at_ms"`
+	Kind string `json:"kind"`
+	From string `json:"from,omitempty"`
+	To   string `json:"to,omitempty"`
+}
+
+// SoakSample is one light probe taken during a soak run.
+type SoakSample struct {
+	AtMS    int64   `json:"at_ms"`
+	Latency float64 `json:"latency_ms"`
+	Loss    float64 `json:"loss_pct"`
+	Score   float64 `json:"score"`
+}
+
+// SoakInfo summarises a long-running stability watch.
+type SoakInfo struct {
+	Iterations   int          `json:"iterations"`
+	IntervalMS   int64        `json:"interval_ms"`
+	DurationMS   int64        `json:"duration_ms"`
+	WindowMS     int64        `json:"worst_window_ms"`
+	WorstAtMS    int64        `json:"worst_window_at_ms,omitempty"`
+	WorstLatency float64      `json:"worst_window_avg_ms,omitempty"`
+	WorstLoss    float64      `json:"worst_window_loss_pct,omitempty"`
+	TotalLoss    float64      `json:"total_loss_pct"`
+	DNSChecks    int          `json:"dns_checks,omitempty"`
+	DNSFailures  int          `json:"dns_failures,omitempty"`
+	TCPChecks    int          `json:"tcp_checks,omitempty"`
+	TCPFailures  int          `json:"tcp_failures,omitempty"`
+	Samples      []SoakSample `json:"samples,omitempty"`
+}
+
+// Likely causes for an unhealthy connection.
+const (
+	CauseHealthy  = "healthy"
+	CauseWireless = "wireless-link"
+	CauseLocal    = "local-network"
+	CauseISP      = "isp-path"
+	CauseDNS      = "dns"
+	CauseUnknown  = "unknown"
+)
 
 // Summary is the final verdict.
 type Summary struct {
-	Score   float64 `json:"score"`
-	Grade   string  `json:"grade"`
-	Verdict string  `json:"verdict"`
-	Pass    int     `json:"pass"`
-	Warn    int     `json:"warn"`
-	Fail    int     `json:"fail"`
-	Skip    int     `json:"skip"`
-	Issues  []Issue `json:"issues"`
+	Score    float64  `json:"score"`
+	Grade    string   `json:"grade"`
+	Verdict  string   `json:"verdict"`
+	Cause    string   `json:"cause"`
+	Evidence []string `json:"evidence,omitempty"`
+	Pass     int      `json:"pass"`
+	Warn     int      `json:"warn"`
+	Fail     int      `json:"fail"`
+	Skip     int      `json:"skip"`
+	Issues   []Issue  `json:"issues"`
 }
 
 // Report is the complete, serialisable result of a run.
 type Report struct {
-	Schema      int         `json:"schema"`
-	Version     string      `json:"version"`
-	StartedAt   time.Time   `json:"started_at"`
-	FinishedAt  time.Time   `json:"finished_at"`
-	DurationMS  int64       `json:"duration_ms"`
-	Host        HostInfo    `json:"host"`
-	Network     NetworkInfo `json:"network"`
-	Results     []Result    `json:"results"`
-	Summary     Summary     `json:"summary"`
-	GeneratedBy string      `json:"generated_by"`
+	Schema      int          `json:"schema"`
+	Version     string       `json:"version"`
+	StartedAt   time.Time    `json:"started_at"`
+	FinishedAt  time.Time    `json:"finished_at"`
+	DurationMS  int64        `json:"duration_ms"`
+	Host        HostInfo     `json:"host"`
+	Network     NetworkInfo  `json:"network"`
+	Gateway     *GatewayInfo `json:"gateway,omitempty"`
+	Stability   []LinkEvent  `json:"stability,omitempty"`
+	Soak        *SoakInfo    `json:"soak,omitempty"`
+	Results     []Result     `json:"results"`
+	Summary     Summary      `json:"summary"`
+	GeneratedBy string       `json:"generated_by"`
 }
 
 // Options controls the depth of a run.
@@ -207,6 +306,14 @@ type Options struct {
 	Resolvers []string
 	// Full enables the deeper latency-under-load sampling.
 	Full bool
+	// Gateway is filled in by Run from link discovery.
+	Gateway string
+	// Interface is the name of the interface carrying the default route.
+	Interface string
+	// WiFi is true when the active path is wireless.
+	WiFi bool
+	// IPv6Addrs are the global IPv6 addresses on the default-route interface.
+	IPv6Addrs []string
 }
 
 // DefaultDomains are widely cached, globally distributed names.
@@ -220,7 +327,7 @@ var DefaultDomains = []string{
 }
 
 // DefaultResolvers mixes the OS resolver with popular public resolvers.
-var DefaultResolvers = []string{"system", "1.1.1.1", "8.8.8.8", "9.9.9.9"}
+var DefaultResolvers = []string{"system", "1.1.1.1", "1.0.0.1", "8.8.8.8", "9.9.9.9"}
 
 // EventType distinguishes engine events.
 type EventType int
@@ -264,6 +371,24 @@ func FormatMbps(mbps float64) string {
 		return fmt.Sprintf("%.1f Mbps", mbps)
 	default:
 		return fmt.Sprintf("%.2f Mbps", mbps)
+	}
+}
+
+// FormatDurationMS renders a millisecond offset as a compact duration.
+func FormatDurationMS(ms int64) string {
+	if ms < 0 {
+		ms = 0
+	}
+	d := time.Duration(ms) * time.Millisecond
+	switch {
+	case d >= time.Hour:
+		return fmt.Sprintf("%dh%02dm", int(d.Hours()), int(d.Minutes())%60)
+	case d >= time.Minute:
+		return fmt.Sprintf("%dm%02ds", int(d.Minutes()), int(d.Seconds())%60)
+	case d >= time.Second:
+		return fmt.Sprintf("%.1fs", d.Seconds())
+	default:
+		return fmt.Sprintf("%dms", ms)
 	}
 }
 

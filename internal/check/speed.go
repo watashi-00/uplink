@@ -18,6 +18,56 @@ type downloadMeta struct {
 	Endpoint string
 }
 
+type uploadMeta struct {
+	Loaded []float64
+}
+
+// latencySampler probes TCP round trips in the background while a transfer
+// saturates the link.
+type latencySampler struct {
+	mu      sync.Mutex
+	samples []float64
+	cancel  context.CancelFunc
+	done    chan struct{}
+}
+
+func startLatencySampler(ctx context.Context) *latencySampler {
+	probeCtx, cancel := context.WithCancel(ctx)
+	s := &latencySampler{cancel: cancel, done: make(chan struct{})}
+	go func() {
+		defer close(s.done)
+		probe := func() {
+			rtt, err := tcpRTT(probeCtx, "1.1.1.1:443", 1200*time.Millisecond)
+			if err != nil {
+				return
+			}
+			s.mu.Lock()
+			s.samples = append(s.samples, rtt)
+			s.mu.Unlock()
+		}
+		probe()
+		ticker := time.NewTicker(120 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-probeCtx.Done():
+				return
+			case <-ticker.C:
+				probe()
+			}
+		}
+	}()
+	return s
+}
+
+func (s *latencySampler) Stop() []float64 {
+	s.cancel()
+	<-s.done
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]float64(nil), s.samples...)
+}
+
 func transferTimeout(size int64) time.Duration {
 	switch {
 	case size <= 8<<20:
@@ -153,32 +203,7 @@ func downloadWithProgress(ctx context.Context, client *http.Client, url string, 
 		total = resp.ContentLength
 	}
 
-	var loaded []float64
-	var mu sync.Mutex
-	loadCtx, stopLoad := context.WithCancel(ctx)
-	loadDone := make(chan struct{})
-	go func() {
-		defer close(loadDone)
-		probe := func() {
-			rtt, err := tcpRTT(loadCtx, "1.1.1.1:443", 1200*time.Millisecond)
-			if err == nil {
-				mu.Lock()
-				loaded = append(loaded, rtt)
-				mu.Unlock()
-			}
-		}
-		probe()
-		ticker := time.NewTicker(120 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-loadCtx.Done():
-				return
-			case <-ticker.C:
-				probe()
-			}
-		}
-	}()
+	sampler := startLatencySampler(ctx)
 
 	buf := make([]byte, 64<<10)
 	var bytesRead int64
@@ -213,18 +238,13 @@ func downloadWithProgress(ctx context.Context, client *http.Client, url string, 
 			if readErr == io.EOF {
 				break
 			}
-			stopLoad()
-			<-loadDone
+			sampler.Stop()
 			return bytesRead, 0, 0, nil, readErr
 		}
 	}
 
 	elapsed := time.Since(start)
-	stopLoad()
-	<-loadDone
-	mu.Lock()
-	samples := append([]float64(nil), loaded...)
-	mu.Unlock()
+	samples := sampler.Stop()
 
 	emit(Event{Type: EventProgress, ID: CheckDownload, Progress: 1, Note: "Complete"})
 	ttfb := float64(firstByte.Microseconds()) / 1000
@@ -281,12 +301,12 @@ func (c *countingReader) Read(p []byte) (int, error) {
 }
 
 // uploadOnce sends one payload and returns the measured throughput.
-func uploadOnce(ctx context.Context, size int64, emit func(Event)) (float64, float64, error) {
+func uploadOnce(ctx context.Context, size int64, emit func(Event)) (float64, float64, []float64, error) {
 	body := bytes.NewReader(make([]byte, size))
 	reader := &countingReader{reader: body, total: size, start: time.Now(), emit: emit, last: time.Now()}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://speed.cloudflare.com/__up", reader)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, nil, err
 	}
 	req.ContentLength = size
 	req.Header.Set("Content-Type", "application/octet-stream")
@@ -295,27 +315,30 @@ func uploadOnce(ctx context.Context, size int64, emit func(Event)) (float64, flo
 	client := newHTTPClient(0, true)
 	defer client.CloseIdleConnections()
 	emit(Event{Type: EventProgress, ID: CheckUpload, Progress: 0.02, Note: "Sending"})
+	sampler := startLatencySampler(ctx)
 	start := time.Now()
 	resp, err := client.Do(req)
+	loaded := sampler.Stop()
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, loaded, err
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return 0, 0, loaded, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	elapsed := time.Since(start).Seconds()
 	if elapsed <= 0 {
 		elapsed = 0.001
 	}
-	return float64(size) * 8 / elapsed / 1e6, elapsed, nil
+	return float64(size) * 8 / elapsed / 1e6, elapsed, loaded, nil
 }
 
 // runUpload measures sustained upload throughput.
-func runUpload(ctx context.Context, opts Options, emit func(Event)) Result {
+func runUpload(ctx context.Context, opts Options, emit func(Event)) (Result, uploadMeta) {
 	started := time.Now()
 	res := Result{ID: CheckUpload, Title: "Upload", Category: "Speed"}
+	meta := uploadMeta{}
 
 	size := opts.UploadBytes
 	if size <= 0 {
@@ -325,7 +348,8 @@ func runUpload(ctx context.Context, opts Options, emit func(Event)) Result {
 	transferCtx, cancel := context.WithTimeout(ctx, uploadTimeout(size))
 	defer cancel()
 
-	mbps, elapsed, err := uploadOnce(transferCtx, size, emit)
+	mbps, elapsed, loaded, err := uploadOnce(transferCtx, size, emit)
+	meta.Loaded = loaded
 	if err != nil {
 		res.Status = StatusWarn
 		res.Score = 40
@@ -338,7 +362,7 @@ func runUpload(ctx context.Context, opts Options, emit func(Event)) Result {
 		})
 		res.Metrics = append(res.Metrics, Metric{Label: "Endpoint", Value: "speed.cloudflare.com"})
 		res.Duration = time.Since(started)
-		return res
+		return res, meta
 	}
 
 	res.Score = scoreUpload(mbps)
@@ -362,7 +386,7 @@ func runUpload(ctx context.Context, opts Options, emit func(Event)) Result {
 	emit(Event{Type: EventProgress, ID: CheckUpload, Progress: 1, Note: "Complete"})
 
 	res.Duration = time.Since(started)
-	return res
+	return res, meta
 }
 
 // bufferLoadWindow is how long a dedicated load phase runs when the download
@@ -371,14 +395,27 @@ const bufferLoadWindow = 2500 * time.Millisecond
 
 // sampleLoadedLatency streams a payload in the background while probing TCP
 // round-trip times, so bufferbloat can be measured even on very fast links.
-func sampleLoadedLatency(ctx context.Context, emit func(Event)) []float64 {
+func sampleLoadedLatency(ctx context.Context, direction string, emit func(Event)) []float64 {
 	loadCtx, stop := context.WithTimeout(ctx, bufferLoadWindow)
 	defer stop()
 
 	client := newHTTPClient(0, false)
 	go func() {
 		defer client.CloseIdleConnections()
-		req, err := http.NewRequestWithContext(loadCtx, http.MethodGet, downloadURL(40<<20), nil)
+		var (
+			req *http.Request
+			err error
+		)
+		if direction == "upload" {
+			payload := make([]byte, 16<<20)
+			req, err = http.NewRequestWithContext(loadCtx, http.MethodPost, "https://speed.cloudflare.com/__up", bytes.NewReader(payload))
+			if err == nil {
+				req.ContentLength = int64(len(payload))
+				req.Header.Set("Content-Type", "application/octet-stream")
+			}
+		} else {
+			req, err = http.NewRequestWithContext(loadCtx, http.MethodGet, downloadURL(40<<20), nil)
+		}
 		if err != nil {
 			return
 		}
@@ -407,65 +444,104 @@ func sampleLoadedLatency(ctx context.Context, emit func(Event)) []float64 {
 					Type:     EventProgress,
 					ID:       CheckBufferbloat,
 					Progress: Clamp(float64(len(samples))/8.0, 0.1, 0.9),
-					Note:     fmt.Sprintf("Latency under load · %d samples", len(samples)),
+					Note:     fmt.Sprintf("Latency under %s load · %d samples", direction, len(samples)),
 				})
 			}
 		}
 	}
 }
 
-// runBufferbloat compares idle latency with latency measured during download.
-func runBufferbloat(ctx context.Context, _ Options, idle Stats, dl downloadMeta, emit func(Event)) Result {
+// runBufferbloat compares idle latency with latency measured while the link is
+// saturated in both directions. Upload often bloats more than download.
+func runBufferbloat(ctx context.Context, _ Options, idle Stats, dl downloadMeta, ul uploadMeta, emit func(Event)) Result {
 	started := time.Now()
 	res := Result{ID: CheckBufferbloat, Title: "Bufferbloat", Category: "Quality"}
 	emit(Event{Type: EventProgress, ID: CheckBufferbloat, Progress: 0.1, Note: "Comparing latency"})
 
-	if !dl.OK {
+	if idle.Recv == 0 {
 		res.Status = StatusSkip
-		res.Message = "Skipped — the download stage did not complete."
+		res.Message = "Skipped — no idle latency baseline was collected."
 		res.Duration = time.Since(started)
 		return res
 	}
 
-	samples := append([]float64(nil), dl.Loaded...)
-	if len(samples) < 3 && ctx.Err() == nil {
-		emit(Event{Type: EventProgress, ID: CheckBufferbloat, Progress: 0.2, Note: "Saturating the link"})
-		samples = append(samples, sampleLoadedLatency(ctx, emit)...)
+	dlSamples := append([]float64(nil), dl.Loaded...)
+	ulSamples := append([]float64(nil), ul.Loaded...)
+
+	if dl.OK && len(dlSamples) < 3 && ctx.Err() == nil {
+		emit(Event{Type: EventProgress, ID: CheckBufferbloat, Progress: 0.2, Note: "Saturating the downlink"})
+		dlSamples = append(dlSamples, sampleLoadedLatency(ctx, "download", emit)...)
 	}
-	if len(samples) < 2 || idle.Recv == 0 {
+	if len(ulSamples) > 0 && len(ulSamples) < 3 && ctx.Err() == nil {
+		emit(Event{Type: EventProgress, ID: CheckBufferbloat, Progress: 0.5, Note: "Saturating the uplink"})
+		ulSamples = append(ulSamples, sampleLoadedLatency(ctx, "upload", emit)...)
+	}
+
+	var dlLoaded, ulLoaded Stats
+	dlIncrease, ulIncrease := 0.0, 0.0
+	if len(dlSamples) >= 2 {
+		dlLoaded = Summarize(dlSamples, 0)
+		dlIncrease = round1(max(0, dlLoaded.Avg-idle.Avg))
+	}
+	if len(ulSamples) >= 2 {
+		ulLoaded = Summarize(ulSamples, 0)
+		ulIncrease = round1(max(0, ulLoaded.Avg-idle.Avg))
+	}
+	if len(dlSamples) < 2 && len(ulSamples) < 2 {
 		res.Status = StatusSkip
 		res.Message = "Skipped — not enough latency samples were collected under load."
 		res.Duration = time.Since(started)
 		return res
 	}
 
-	dl.Loaded = samples
-	loaded := Summarize(dl.Loaded, 0)
-	increase := round1(max(0, loaded.Avg-idle.Avg))
-	res.Score = scoreBufferbloat(increase)
-	res.Samples = dl.Loaded
-	res.Metrics = append(res.Metrics,
-		Metric{Label: "Idle latency", Value: FormatMS(idle.Avg)},
-		Metric{Label: "Loaded latency", Value: FormatMS(loaded.Avg), Hint: fmt.Sprintf("p95 %s", FormatMS(loaded.P95))},
-		Metric{Label: "Increase", Value: "+" + FormatMS(increase)},
-	)
-	res.Message = fmt.Sprintf("%s idle → %s loaded (+%s).", FormatMS(idle.Avg), FormatMS(loaded.Avg), FormatMS(increase))
+	worst := max(dlIncrease, ulIncrease)
+	direction := "download"
+	res.Samples = dlSamples
+	if ulIncrease > dlIncrease {
+		direction = "upload"
+		res.Samples = ulSamples
+	}
+
+	res.Score = scoreBufferbloat(worst)
+	res.Metrics = append(res.Metrics, Metric{Label: "Idle latency", Value: FormatMS(idle.Avg)})
+	if len(dlSamples) >= 2 {
+		res.Metrics = append(res.Metrics, Metric{
+			Label: "Under download",
+			Value: fmt.Sprintf("%s avg (+%s)", FormatMS(dlLoaded.Avg), FormatMS(dlIncrease)),
+			Hint:  fmt.Sprintf("p95 %s", FormatMS(dlLoaded.P95)),
+		})
+	}
+	if len(ulSamples) >= 2 {
+		res.Metrics = append(res.Metrics, Metric{
+			Label: "Under upload",
+			Value: fmt.Sprintf("%s avg (+%s)", FormatMS(ulLoaded.Avg), FormatMS(ulIncrease)),
+			Hint:  fmt.Sprintf("p95 %s", FormatMS(ulLoaded.P95)),
+		})
+	}
+	res.Metrics = append(res.Metrics, Metric{Label: "Worst increase", Value: "+" + FormatMS(worst), Hint: direction + " load"})
+	res.Message = fmt.Sprintf("Idle %s → %s under %s load (+%s).",
+		FormatMS(idle.Avg), FormatMS(dlLoaded.Avg), direction, FormatMS(worst))
+	if len(dlSamples) >= 2 && len(ulSamples) >= 2 {
+		res.Message = fmt.Sprintf("Idle %s → %s down (+%s), %s up (+%s).",
+			FormatMS(idle.Avg), FormatMS(dlLoaded.Avg), FormatMS(dlIncrease),
+			FormatMS(ulLoaded.Avg), FormatMS(ulIncrease))
+	}
 
 	switch {
-	case increase <= 30:
+	case worst <= 30:
 		res.Status = StatusPass
-	case increase <= 100:
+	case worst <= 100:
 		res.Status = StatusWarn
 		res.Issues = append(res.Issues, Issue{
 			Check: CheckBufferbloat, Severity: StatusWarn,
-			Message: fmt.Sprintf("Latency rises by %s under load.", FormatMS(increase)),
-			Hint:    "Enable SQM/QoS on the router to keep calls smooth during downloads.",
+			Message: fmt.Sprintf("Latency rises by %s under %s load.", FormatMS(worst), direction),
+			Hint:    "Enable SQM/QoS on the router to keep calls smooth while the link is busy.",
 		})
 	default:
 		res.Status = StatusFail
 		res.Issues = append(res.Issues, Issue{
 			Check: CheckBufferbloat, Severity: StatusFail,
-			Message: fmt.Sprintf("Bufferbloat is severe (+%s under load).", FormatMS(increase)),
+			Message: fmt.Sprintf("Bufferbloat is severe (+%s under %s load).", FormatMS(worst), direction),
 			Hint:    "The router is queuing too much data. Enable SQM/QoS or lower the link rate.",
 		})
 	}

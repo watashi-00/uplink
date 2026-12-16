@@ -349,18 +349,35 @@ func (m *Model) View() string {
 	}
 
 	header := m.viewHeader()
-	bodyHeight := m.height - lipglossHeight(header) - 2
+	footer := m.viewFooter()
+	bodyHeight := m.height - lipglossHeight(header) - lipglossHeight(footer) - 2
 	if bodyHeight < 3 {
 		bodyHeight = 3
 	}
-	body := m.viewBody(bodyHeight)
-	footer := m.viewFooter()
-
-	return header + "\n" + body + "\n" + footer
+	body := clampLines(m.viewBody(bodyHeight), m.width, bodyHeight)
+	return clampLines(header+"\n"+body+"\n"+footer, m.width, m.height)
 }
 
 func lipglossHeight(s string) int {
 	return len(strings.Split(s, "\n"))
+}
+
+// clampLines caps a rendered block to maxLines and truncates any line wider
+// than width. It is the last line of defence against a long URL, hostname or
+// metric pushing the dashboard past the terminal bounds.
+func clampLines(s string, width, maxLines int) string {
+	lines := strings.Split(s, "\n")
+	if maxLines > 0 && len(lines) > maxLines {
+		lines = lines[:maxLines]
+	}
+	if width > 0 {
+		for i, line := range lines {
+			if lipgloss.Width(line) > width {
+				lines[i] = fit(line, width)
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func (m *Model) viewHeader() string {
@@ -547,7 +564,8 @@ func (m *Model) viewDetail(width, height int) string {
 	} else {
 		content = m.checkContent(check.Definitions[m.cursor-1], inner)
 	}
-	return panel.Render(clipLines(content, height-4))
+	content = clampLines(content, inner, max(1, height-4))
+	return panel.Render(content)
 }
 
 func (m *Model) overviewContent(width int) string {
@@ -601,7 +619,18 @@ func (m *Model) overviewContent(width int) string {
 	}
 
 	if m.finished && m.report != nil {
-		lines = append(lines, styleText.Render(wrapText(m.report.Summary.Verdict, width)), "")
+		summary := m.report.Summary
+		lines = append(lines, styleText.Render(wrapText(summary.Verdict, width)), "")
+		if summary.Cause != "" && summary.Cause != check.CauseHealthy {
+			lines = append(lines, styleMuted.Render("likely cause  ")+styleText.Bold(true).Render(causeTitle(summary.Cause)), "")
+			for i, ev := range summary.Evidence {
+				if i >= 2 {
+					break
+				}
+				lines = append(lines, styleFaint.Render(wrapText("· "+ev, width)))
+			}
+			lines = append(lines, "")
+		}
 	} else {
 		lines = append(lines, styleMuted.Render("Provisional score while the run is in progress."), "")
 	}
@@ -668,9 +697,10 @@ func (m *Model) checkContent(def check.Def, width int) string {
 	}
 
 	for _, metric := range res.Metrics {
-		label := fmt.Sprintf("%-18s", metric.Label)
-		line := styleMuted.Render(label) + " " + styleText.Render(fit(metric.Value, max(8, width-20)))
-		lines = append(lines, line)
+		label := fmt.Sprintf("%-18s", fit(metric.Label, 18))
+		valueWidth := max(8, width-20)
+		line := styleMuted.Render(label) + " " + styleText.Render(fit(metric.Value, valueWidth))
+		lines = append(lines, fit(line, width))
 	}
 	if len(res.Metrics) > 0 {
 		lines = append(lines, "")
@@ -840,6 +870,23 @@ func (m *Model) gradeInline() string {
 	return badge("LIVE", styleBrand)
 }
 
+func causeTitle(cause string) string {
+	switch cause {
+	case check.CauseWireless:
+		return "wireless link"
+	case check.CauseLocal:
+		return "local network"
+	case check.CauseISP:
+		return "ISP path"
+	case check.CauseDNS:
+		return "DNS resolver"
+	case check.CauseHealthy:
+		return "healthy"
+	default:
+		return "unknown"
+	}
+}
+
 func (m *Model) countsLine() string {
 	pass, warn, fail, skip := 0, 0, 0, 0
 	for _, res := range m.results {
@@ -963,7 +1010,9 @@ func clipLines(s string, maxLines int) string {
 	return strings.Join(lines, "\n")
 }
 
-// wrapText greedily wraps plain text to width columns.
+// wrapText greedily wraps plain text to width columns. Words longer than the
+// width (URLs, IPv6 addresses, hashes) are hard-broken so no line can overflow
+// its panel.
 func wrapText(s string, width int) string {
 	if width <= 0 {
 		return s
@@ -975,21 +1024,63 @@ func wrapText(s string, width int) string {
 			out = append(out, "")
 			continue
 		}
-		line := ""
+		line, lineW := "", 0
 		for _, word := range words {
+			for lipgloss.Width(word) > width {
+				if line != "" {
+					out = append(out, line)
+					line, lineW = "", 0
+				}
+				chunk, rest := splitAtWidth(word, width)
+				if chunk == "" {
+					runes := []rune(word)
+					chunk, rest = string(runes[:1]), string(runes[1:])
+				}
+				out = append(out, chunk)
+				word = rest
+			}
+			if word == "" {
+				continue
+			}
+			ww := lipgloss.Width(word)
 			switch {
 			case line == "":
-				line = word
-			case len([]rune(line))+1+len([]rune(word)) <= width:
+				line, lineW = word, ww
+			case lineW+1+ww <= width:
 				line += " " + word
+				lineW += 1 + ww
 			default:
 				out = append(out, line)
-				line = word
+				line, lineW = word, ww
 			}
 		}
-		out = append(out, line)
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	for i, line := range out {
+		if lipgloss.Width(line) > width {
+			out[i] = fit(line, width)
+		}
 	}
 	return strings.Join(out, "\n")
+}
+
+// splitAtWidth splits s into the longest prefix that fits in width columns and
+// the remainder.
+func splitAtWidth(s string, width int) (head, tail string) {
+	if width <= 0 {
+		return "", s
+	}
+	w := 0
+	for i, r := range s {
+		rw := lipgloss.Width(string(r))
+		if w+rw > width {
+			return s[:i], s[i:]
+		}
+		w += rw
+	}
+	return s, ""
 }
 
 func rowHelp(key, desc string) string {

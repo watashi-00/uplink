@@ -112,34 +112,65 @@ func tlsVersionName(v uint16) string {
 }
 
 // runTLS performs a verified TLS handshake, covering certificate validation.
+// TCP connect and TLS handshake are timed separately so a PMTU blackhole or a
+// middlebox that lets SYN/ACK through but stalls the handshake is visible.
 func runTLS(ctx context.Context, opts Options, emit func(Event)) Result {
 	started := time.Now()
 	res := Result{ID: CheckTLS, Title: "TLS handshake", Category: "Transport"}
 	host := "cloudflare.com"
 
-	emit(Event{Type: EventProgress, ID: CheckTLS, Progress: 0.3, Note: "Negotiating " + host})
+	emit(Event{Type: EventProgress, ID: CheckTLS, Progress: 0.2, Note: "Connecting to " + host})
 	dialer := &net.Dialer{Timeout: opts.Timeout}
-	start := time.Now()
-	conn, err := tls.DialWithDialer(dialer, "tcp", host+":443", &tls.Config{
-		ServerName: host,
-		MinVersion: tls.VersionTLS12,
-	})
-	handshakeMS := float64(time.Since(start).Microseconds()) / 1000
-
+	connectStart := time.Now()
+	raw, err := dialer.DialContext(ctx, "tcp", host+":443")
+	connectMS := float64(time.Since(connectStart).Microseconds()) / 1000
 	if err != nil {
 		res.Status = StatusFail
 		res.Score = 0
 		res.Error = err.Error()
-		res.Message = "TLS handshake failed."
+		res.Message = "TCP connection to the TLS endpoint failed."
+		res.Metrics = append(res.Metrics, Metric{Label: "TCP connect", Value: FormatMS(connectMS)})
 		res.Issues = append(res.Issues, Issue{
 			Check: CheckTLS, Severity: StatusFail,
-			Message: "Could not establish a trusted TLS connection to " + host + ".",
+			Message: "Could not open TCP port 443 to " + host + ".",
 			Hint:    err.Error(),
 		})
 		res.Duration = time.Since(started)
 		return res
 	}
-	defer conn.Close()
+	defer raw.Close()
+
+	emit(Event{Type: EventProgress, ID: CheckTLS, Progress: 0.6, Note: "Negotiating TLS"})
+	conn := tls.Client(raw, &tls.Config{
+		ServerName: host,
+		MinVersion: tls.VersionTLS12,
+	})
+	handshakeStart := time.Now()
+	handshakeErr := conn.HandshakeContext(ctx)
+	handshakeMS := float64(time.Since(handshakeStart).Microseconds()) / 1000
+	totalMS := connectMS + handshakeMS
+
+	if handshakeErr != nil {
+		res.Status = StatusFail
+		res.Score = 0
+		res.Error = handshakeErr.Error()
+		res.Message = "TLS handshake failed after TCP connected."
+		res.Metrics = append(res.Metrics,
+			Metric{Label: "TCP connect", Value: FormatMS(connectMS)},
+			Metric{Label: "TLS handshake", Value: FormatMS(handshakeMS)},
+		)
+		issue := Issue{
+			Check: CheckTLS, Severity: StatusFail,
+			Message: "Could not establish a trusted TLS connection to " + host + ".",
+			Hint:    handshakeErr.Error(),
+		}
+		if handshakeMS > connectMS*2+300 {
+			issue.Hint = "TCP connected quickly but the TLS handshake stalled. This pattern often means a PMTU blackhole or a filtering middlebox. " + handshakeErr.Error()
+		}
+		res.Issues = append(res.Issues, issue)
+		res.Duration = time.Since(started)
+		return res
+	}
 
 	state := conn.ConnectionState()
 	emit(Event{Type: EventProgress, ID: CheckTLS, Progress: 0.9, Note: "Validating certificate"})
@@ -161,7 +192,9 @@ func runTLS(ctx context.Context, opts Options, emit func(Event)) Result {
 		Metric{Label: "Protocol", Value: version},
 		Metric{Label: "Cipher", Value: cipher},
 		Metric{Label: "Certificate", Value: fmt.Sprintf("valid for %d days", daysLeft), Hint: issuer},
-		Metric{Label: "Handshake", Value: FormatMS(handshakeMS)},
+		Metric{Label: "TCP connect", Value: FormatMS(connectMS)},
+		Metric{Label: "TLS handshake", Value: FormatMS(handshakeMS)},
+		Metric{Label: "Total", Value: FormatMS(totalMS)},
 	)
 	res.Score = 100
 	res.Status = StatusPass

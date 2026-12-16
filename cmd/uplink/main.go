@@ -34,6 +34,8 @@ var (
 	flagPlain      bool
 	flagNoColor    bool
 	flagSave       string
+	flagWatch      time.Duration
+	flagInterval   time.Duration
 
 	exitCode int
 )
@@ -73,6 +75,8 @@ func newRootCommand() *cobra.Command {
 			"  uplink --full              # thorough pass (75 MB down, 10 MB up)",
 			"  uplink --json > report.json",
 			"  uplink --plain --save report.json",
+			"  uplink --watch 30m --interval 5s --save soak.json",
+			"  uplink compare baseline.json current.json",
 		}, "\n"),
 		Version:       version,
 		SilenceUsage:  true,
@@ -95,6 +99,8 @@ func newRootCommand() *cobra.Command {
 	flags.BoolVar(&flagPlain, "plain", false, "disable the interactive dashboard")
 	flags.BoolVar(&flagNoColor, "no-color", false, "disable ANSI colors")
 	flags.StringVar(&flagSave, "save", "", "write the JSON report to this path when the run ends")
+	flags.DurationVar(&flagWatch, "watch", 0, "soak mode: keep probing for this long (e.g. 30m) and summarise stability")
+	flags.DurationVar(&flagInterval, "interval", 5*time.Second, "pause between probe rounds in --watch mode")
 
 	root.AddCommand(&cobra.Command{
 		Use:   "version",
@@ -106,7 +112,44 @@ func newRootCommand() *cobra.Command {
 		},
 	})
 
+	root.AddCommand(newCompareCommand())
+
 	return root
+}
+
+func newCompareCommand() *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "compare BEFORE.json AFTER.json",
+		Short: "Diff two saved JSON reports check by check",
+		Long: strings.Join([]string{
+			"Compares two reports written by --save or --json.",
+			"For every check it shows status and score changes, changed metrics,",
+			"plus context such as public IP, Wi-Fi link, gateway and link events.",
+		}, "\n"),
+		Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if flagNoColor || os.Getenv("NO_COLOR") != "" {
+				lipgloss.SetColorProfile(termenv.Ascii)
+			}
+			before, err := render.LoadReport(args[0])
+			if err != nil {
+				return err
+			}
+			after, err := render.LoadReport(args[1])
+			if err != nil {
+				return err
+			}
+			diff := render.Compare(before, after)
+			if asJSON {
+				return render.CompareJSON(cmd.OutOrStdout(), diff)
+			}
+			render.PlainCompare(cmd.OutOrStdout(), diff)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print the diff as JSON")
+	return cmd
 }
 
 func run(cmd *cobra.Command, _ []string) error {
@@ -134,6 +177,40 @@ func run(cmd *cobra.Command, _ []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+
+	if flagWatch != 0 || cmd.Flags().Changed("watch") {
+		if flagWatch <= 0 {
+			return fmt.Errorf("--watch must be a positive duration (e.g. 30m)")
+		}
+		if flagInterval < 200*time.Millisecond {
+			return fmt.Errorf("--interval must be at least 200ms")
+		}
+		progress := &progressPrinter{enabled: !flagJSON && isTerminal(os.Stderr)}
+		report := check.RunSoak(ctx, check.SoakOptions{
+			Interval: flagInterval,
+			Duration: flagWatch,
+			Timeout:  opts.Timeout,
+			Domains:  opts.Domains,
+		}, progress.handle)
+		progress.done()
+		if flagJSON {
+			if err := render.JSON(os.Stdout, report); err != nil {
+				return err
+			}
+		} else {
+			render.Plain(os.Stdout, report)
+		}
+		if flagSave != "" {
+			if err := writeReport(flagSave, report); err != nil {
+				return err
+			}
+			fmt.Fprintln(os.Stderr, dimStyle.Render("report saved to ")+flagSave)
+		}
+		if report.Summary.Fail > 0 {
+			exitCode = 1
+		}
+		return nil
+	}
 
 	interactive := !flagJSON && !flagPlain && isTerminal(os.Stdout) && isTerminal(os.Stdin)
 	if interactive {

@@ -1,0 +1,23 @@
+
+There is 1 interface on the system:
+
+    Name                   : Wi-Fi
+    Description            : Intel(R) Wi-Fi 6 AX201 160MHz
+    GUID                   : 1c2d3e4f-5a6b-7c8d-9e0f-112233445566
+    Physical address       : a0:b1:c2:d3:e4:f5
+    Interface type         : Primary
+    State                  : connected
+    SSID                   : HomeNet
+    BSSID                  : a4:2b:8c:11:22:33
+    Network type           : Infrastructure
+    Radio type             : 802.11ac
+    Authentication         : WPA2-Personal
+    Cipher                 : CCMP
+    Connection mode        : Profile
+    Channel                : 149
+    Receive rate (Mbps)    : 866.7
+    Transmit rate (Mbps)   : 780
+    Signal                 : 86%
+    Profile                : HomeNet
+
+    Hosted network status  : Not available

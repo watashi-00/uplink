@@ -63,8 +63,48 @@ func combineLatency(targets []latencyTarget) Stats {
 	return combined
 }
 
+// probeGateway measures the first hop. ICMP is preferred because routers answer
+// it directly; a TCP handshake to a closed port is the unprivileged fallback.
+func probeGateway(ctx context.Context, gw string, timeout time.Duration, samples int) *GatewayInfo {
+	if !isIPv4(gw) {
+		return nil
+	}
+	if samples < 3 {
+		samples = 3
+	}
+	if timeout > 900*time.Millisecond {
+		timeout = 900 * time.Millisecond
+	}
+	if timeout < 200*time.Millisecond {
+		timeout = 200 * time.Millisecond
+	}
+
+	times := pingHost(ctx, gw, samples, timeout)
+	source := "icmp"
+	if len(times) == 0 {
+		for _, port := range []string{"1", "9", "80", "443", "53"} {
+			var got []float64
+			for i := 0; i < samples && ctx.Err() == nil; i++ {
+				rtt, ok := tcpProbe(ctx, net.JoinHostPort(gw, port), timeout)
+				if ok {
+					got = append(got, rtt)
+				}
+			}
+			if len(got) > 0 {
+				times = got
+				source = "tcp/" + port
+				break
+			}
+		}
+	}
+	if len(times) == 0 {
+		return nil
+	}
+	return &GatewayInfo{Address: gw, Source: source, Stats: Summarize(times, samples)}
+}
+
 // runLatency samples TCP handshakes against three independent anycast networks.
-func runLatency(ctx context.Context, opts Options, emit func(Event)) Result {
+func runLatency(ctx context.Context, opts Options, emit func(Event)) (Result, *GatewayInfo) {
 	started := time.Now()
 	res := Result{ID: CheckLatency, Title: "Latency & jitter", Category: "Quality"}
 
@@ -76,6 +116,14 @@ func runLatency(ctx context.Context, opts Options, emit func(Event)) Result {
 	samples := opts.Samples
 	if samples < 4 {
 		samples = 4
+	}
+
+	var gateway *GatewayInfo
+	if opts.Gateway != "" {
+		emit(Event{Type: EventProgress, ID: CheckLatency, Progress: 0.01, Note: "Probing gateway " + opts.Gateway})
+		// First-hop probes are informational and ping spacing is 1 s on several
+		// platforms, so cap them at three samples to keep the run fast.
+		gateway = probeGateway(ctx, opts.Gateway, opts.Timeout, min(samples, 3))
 	}
 
 	total := samples * len(targets)
@@ -124,10 +172,20 @@ func runLatency(ctx context.Context, opts Options, emit func(Event)) Result {
 			Hint:  fmt.Sprintf("jitter %s · p95 %s", FormatMS(t.Stats.Jitter), FormatMS(t.Stats.P95)),
 		})
 	}
+	if gateway != nil {
+		res.Metrics = append(res.Metrics, Metric{
+			Label: "Gateway",
+			Value: fmt.Sprintf("%s · %s avg · %.0f%% loss", gateway.Address, FormatMS(gateway.Stats.Avg), gateway.Stats.Loss),
+			Hint:  fmt.Sprintf("%s · jitter %s · p95 %s", gateway.Source, FormatMS(gateway.Stats.Jitter), FormatMS(gateway.Stats.P95)),
+		})
+	} else if opts.Gateway == "" {
+		res.Metrics = append(res.Metrics, Metric{Label: "Gateway", Value: "not detected", Hint: "first hop was not probed"})
+	}
 	res.Metrics = append(res.Metrics,
 		Metric{Label: "Samples", Value: fmt.Sprintf("%d successful of %d", combined.Recv, combined.Sent)},
 		Metric{Label: "Jitter", Value: FormatMS(combined.Jitter), Hint: "mean absolute change between probes"},
 		Metric{Label: "Loss", Value: fmt.Sprintf("%.0f%%", combined.Loss)},
+		Metric{Label: "Method", Value: "TCP handshake", Hint: "no ICMP — RTT is slightly higher than ping"},
 	)
 
 	switch {
@@ -179,6 +237,29 @@ func runLatency(ctx context.Context, opts Options, emit func(Event)) Result {
 		})
 	}
 
+	if gateway != nil {
+		switch {
+		case gateway.Stats.Loss >= 2:
+			res.Issues = append(res.Issues, Issue{
+				Check: CheckLatency, Severity: StatusWarn,
+				Message: fmt.Sprintf("The gateway %s drops %.0f%% of probes.", gateway.Address, gateway.Stats.Loss),
+				Hint:    "Loss on the first hop points at the local link, not the ISP. Check Wi-Fi signal, cabling and the router.",
+			})
+			if res.Status == StatusPass {
+				res.Status = StatusWarn
+			}
+		case gateway.Stats.Jitter > 10:
+			res.Issues = append(res.Issues, Issue{
+				Check: CheckLatency, Severity: StatusWarn,
+				Message: fmt.Sprintf("The gateway %s answers with %.1f ms of jitter.", gateway.Address, gateway.Stats.Jitter),
+				Hint:    "A noisy first hop is usually Wi-Fi contention, a busy router or a bad cable.",
+			})
+			if res.Status == StatusPass {
+				res.Status = StatusWarn
+			}
+		}
+	}
+
 	res.Duration = time.Since(started)
-	return res
+	return res, gateway
 }

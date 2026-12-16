@@ -93,6 +93,94 @@ func TestViewFitsTerminal(t *testing.T) {
 	}
 }
 
+func denseReport() *check.Report {
+	rep := demoReport()
+	rep.Host.Hostname = "a-very-long-workstation-hostname.internal.example"
+	rep.Network.Interface = "Wi-Fi 6E (MediaTek MT7921 Wireless LAN Card)"
+	rep.Network.WiFi = &check.WiFiInfo{SSID: "A Rather Long Network Name", Band: "5 GHz", Channel: 149, RSSI: -71, PHYRate: 1201}
+	rep.Summary.Score = 47
+	rep.Summary.Grade = "D"
+	rep.Summary.Verdict = "The connection works, but several stages are struggling. Start with the wireless link and the DNS resolver, then re-run the validation to confirm whether the operator path recovers."
+	rep.Summary.Cause = check.CauseWireless
+	rep.Summary.Evidence = []string{
+		"Wi-Fi: Wi-Fi signal is weak (-78 dBm, poor). The adapter reported frequent retries and the PHY rate collapsed from 1201 Mbps to 54 Mbps during the run.",
+		"The Wi-Fi band changed 2 time(s) during the run (5 GHz → 2.4 GHz) and the largest latency spike within 5 s was 412.7 ms.",
+		"Gateway 192.168.1.1: 0% loss, 2.1 ms avg, 0.5 ms jitter (icmp)",
+	}
+	longHint := "Slow upload hurts video calls and cloud backups. Check whether another device on the same link is saturating the uplink, move closer to the access point, or ask your provider about the plan's upload rate."
+	issue := check.Issue{
+		Check: check.CheckUpload, Severity: check.StatusFail,
+		Message: "Upload speed is low (3.2 Mbps) and the sustained transfer stalled for 12 seconds after an unbroken https://speed.cloudflare.com/__down?bytes=250000000000000000000000000000 request.",
+		Hint:    longHint,
+	}
+	rep.Summary.Issues = append(rep.Summary.Issues, issue)
+	for i := range rep.Results {
+		res := &rep.Results[i]
+		res.Message = res.Message + " Sustained transfer stalled after an unbroken https://speed.cloudflare.com/__down?bytes=250000000000000000000000000000 measurement and never recovered within the configured timeout."
+		res.Metrics = append(res.Metrics,
+			check.Metric{Label: "Cloudflare (1.1.1.1)", Value: "1234.5 ms avg · 4/4 ok · max 1500.0 ms · score 42", Hint: longHint},
+			check.Metric{Label: "A very long metric label that overflows", Value: "https://speed.cloudflare.com/__down?bytes=250000000000000000000000000000"},
+			check.Metric{Label: "Note", Value: ""},
+		)
+		res.Issues = append(res.Issues, issue, issue, issue, issue)
+		if res.ID == check.CheckUpload {
+			res.Status = check.StatusFail
+			res.Score = 0
+		}
+	}
+	return rep
+}
+
+func TestViewFitsTerminalWithDenseContent(t *testing.T) {
+	sizes := [][2]int{{120, 40}, {100, 30}, {90, 24}, {70, 20}, {50, 16}, {30, 10}, {100, 16}, {96, 16}, {97, 17}, {40, 12}, {39, 11}}
+	for _, size := range sizes {
+		for _, state := range []string{"finished", "running", "help"} {
+			m := New("test", check.Options{}, nil)
+			m.width, m.height, m.ready = size[0], size[1], true
+			rep := denseReport()
+			m.elapsed = 12 * time.Second
+			m.displayScore = 47
+			if state == "running" {
+				m.report = nil
+				m.results = map[string]check.Result{}
+				m.running = check.CheckUpload
+				m.progress[check.CheckUpload] = 0.62
+				m.notes[check.CheckUpload] = "Uploading to speed.cloudflare.com through a long note that should be clipped cleanly"
+			} else {
+				m.report = rep
+				m.finished = true
+				m.results = map[string]check.Result{}
+				for _, res := range rep.Results {
+					m.results[res.ID] = res
+				}
+				m.help = state == "help"
+			}
+			maxCursor := len(check.Definitions)
+			if state == "help" {
+				maxCursor = 0
+			}
+			for cursor := 0; cursor <= maxCursor; cursor++ {
+				m.cursor = cursor
+				view := m.View()
+				if strings.TrimSpace(view) == "" {
+					t.Fatalf("%s %dx%d cursor %d: empty view", state, size[0], size[1], cursor)
+				}
+				lines := strings.Split(view, "\n")
+				if len(lines) > size[1] {
+					t.Fatalf("%s %dx%d cursor %d: view has %d lines, terminal has %d",
+						state, size[0], size[1], cursor, len(lines), size[1])
+				}
+				for _, line := range lines {
+					if w := lipgloss.Width(line); w > size[0] {
+						t.Fatalf("%s %dx%d cursor %d: line width %d exceeds terminal: %q",
+							state, size[0], size[1], cursor, w, line)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestHelpAndNarrow(t *testing.T) {
 	m := New("test", check.Options{}, nil)
 	m.width, m.height, m.ready = 72, 22, true

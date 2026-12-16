@@ -1,0 +1,11 @@
+Connected to a4:2b:8c:11:22:33 (on wlan0)
+	SSID: HomeNet
+	freq: 5180
+	RX: 123456 bytes (789 packets)
+	TX: 654321 bytes (321 packets)
+	signal: -58 dBm
+	rx bitrate: 866.7 MBit/s VHT-MCS 9 80MHz short GI VHT-NSS 2
+	tx bitrate: 433.3 MBit/s VHT-MCS 9 80MHz short GI VHT-NSS 2
+	bss flags: short-slot-time
+	dtim period: 2
+	beacon int: 100

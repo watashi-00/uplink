@@ -9,15 +9,18 @@ import (
 
 // linkInfo is the local view of the path to the internet.
 type linkInfo struct {
-	Interface string
-	LocalIP   string
-	Gateway   string
-	MTU       int
-	IPv6      []string
+	Interface     string
+	LocalIP       string
+	Gateway       string
+	DefaultRoutes int
+	MTU           int
+	IPv6          []string
+	WiFi          *WiFiInfo
 }
 
 // discoverLink finds the interface that carries the default route, its address,
-// the default gateway and any global IPv6 addresses.
+// the default gateway, global IPv6 addresses on that same interface and, when
+// the path is wireless, the Wi-Fi link details.
 func discoverLink() linkInfo {
 	var info linkInfo
 
@@ -28,9 +31,14 @@ func discoverLink() linkInfo {
 		_ = conn.Close()
 	}
 
+	routes := defaultRoutes()
+	if len(routes) > 0 {
+		info.Gateway = routes[0].Gateway
+		info.DefaultRoutes = len(routes)
+	}
+
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		info.Gateway = gateway()
 		return info
 	}
 
@@ -40,6 +48,7 @@ func discoverLink() linkInfo {
 			continue
 		}
 		matched := false
+		var v6 []string
 		for _, a := range addrs {
 			ip, _, err := net.ParseCIDR(a.String())
 			if err != nil {
@@ -49,22 +58,42 @@ func discoverLink() linkInfo {
 				matched = true
 			}
 			if ip.To4() == nil && isGlobalIPv6(ip.String()) {
-				info.IPv6 = append(info.IPv6, ip.String())
+				v6 = append(v6, ip.String())
 			}
 		}
 		if matched {
 			info.Interface = iface.Name
 			info.MTU = iface.MTU
+			// Only IPv6 addresses on the interface that carries the default
+			// IPv4 route count. WSL, Hyper-V and VPN adapters otherwise create
+			// false positives.
+			info.IPv6 = v6
 		}
 	}
 
-	info.Gateway = gateway()
+	if info.Interface != "" {
+		if wifi, ok := detectWiFi(info.Interface); ok {
+			info.WiFi = wifi
+		}
+	}
 	return info
 }
 
 // runLink reports the local link. It is informational and has no weight.
 func runLink(ctx context.Context, _ Options, emit func(Event)) (Result, linkInfo) {
 	started := time.Now()
+	emit(Event{Type: EventProgress, ID: CheckLink, Progress: 0.2, Note: "Inspecting interfaces"})
+
+	info := discoverLink()
+	emit(Event{Type: EventProgress, ID: CheckLink, Progress: 0.8, Note: "Reading gateway"})
+
+	res := buildLinkResult(info)
+	res.Duration = time.Since(started)
+	return res, info
+}
+
+// buildLinkResult turns discovered link facts into a check result.
+func buildLinkResult(info linkInfo) Result {
 	res := Result{
 		ID:       CheckLink,
 		Title:    "Local link",
@@ -72,16 +101,18 @@ func runLink(ctx context.Context, _ Options, emit func(Event)) (Result, linkInfo
 		Status:   StatusPass,
 		Score:    100,
 	}
-	emit(Event{Type: EventProgress, ID: CheckLink, Progress: 0.2, Note: "Inspecting interfaces"})
-
-	info := discoverLink()
-	emit(Event{Type: EventProgress, ID: CheckLink, Progress: 0.8, Note: "Reading gateway"})
-
 	res.Metrics = append(res.Metrics,
 		Metric{Label: "Interface", Value: fallback(info.Interface, "unknown")},
 		Metric{Label: "Local address", Value: fallback(info.LocalIP, "none")},
 		Metric{Label: "Gateway", Value: fallback(info.Gateway, "not detected")},
 	)
+	if info.DefaultRoutes > 1 {
+		res.Metrics = append(res.Metrics, Metric{
+			Label: "Default routes",
+			Value: fmt.Sprintf("%d · using %s", info.DefaultRoutes, info.Gateway),
+			Hint:  "lowest metric wins; VPNs, Hyper-V and ICS can add extra routes",
+		})
+	}
 	if info.MTU > 0 {
 		res.Metrics = append(res.Metrics, Metric{Label: "MTU", Value: fmt.Sprintf("%d bytes", info.MTU)})
 	}
@@ -114,8 +145,15 @@ func runLink(ctx context.Context, _ Options, emit func(Event)) (Result, linkInfo
 		res.Message = fmt.Sprintf("%s · %s · gateway %s", info.Interface, info.LocalIP, info.Gateway)
 	}
 
-	res.Duration = time.Since(started)
-	return res, info
+	if info.DefaultRoutes > 1 {
+		res.Issues = append(res.Issues, Issue{
+			Check: CheckLink, Severity: StatusWarn,
+			Message: fmt.Sprintf("%d IPv4 default routes are configured; using %s.", info.DefaultRoutes, info.Gateway),
+			Hint:    "This is normal with a VPN or virtual adapters, but it can send probes through the wrong path.",
+		})
+	}
+
+	return res
 }
 
 func fallback(v, alt string) string {

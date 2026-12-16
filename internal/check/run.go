@@ -45,7 +45,11 @@ func runIPv6(ctx context.Context, opts Options, v4Avg float64, emit func(Event))
 	started := time.Now()
 	res := Result{ID: CheckIPv6, Title: "IPv6", Category: "Network"}
 	addrs := opts.IPv6Addrs
-	if len(addrs) == 0 {
+	if len(addrs) == 0 && opts.Interface == "" {
+		// Callers that did not run link discovery get the best-effort global
+		// list. When discovery ran and found no IPv6 on the default-route
+		// interface, the result must be a skip: scanning every interface here
+		// would let WSL, Hyper-V or VPN adapters fake IPv6 connectivity.
 		addrs = globalIPv6Addrs()
 	}
 

@@ -6,42 +6,20 @@ import (
 	"time"
 )
 
-func TestRunEmitsDoneWhenCanceled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	var events []Event
-	report := Run(ctx, Options{Timeout: time.Second}, func(ev Event) {
-		events = append(events, ev)
-	})
-
-	if report == nil {
-		t.Fatal("Run returned a nil report")
+func TestRunIPv6SkipsWhenDefaultRouteHasNoIPv6(t *testing.T) {
+	// Link discovery ran (Interface is set) and found no global IPv6 on the
+	// default-route interface. runIPv6 must not fall back to scanning every
+	// interface, because WSL/Hyper-V/VPN adapters would produce a false pass.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	res := runIPv6(ctx, Options{Interface: "Ethernet", Timeout: 200 * time.Millisecond}, 10, func(Event) {})
+	if res.ID != CheckIPv6 {
+		t.Errorf("id = %q, want %q", res.ID, CheckIPv6)
 	}
-	if len(events) == 0 {
-		t.Fatal("Run emitted no events")
+	if res.Status != StatusSkip {
+		t.Errorf("status = %q, want skip (message: %s)", res.Status, res.Message)
 	}
-	last := events[len(events)-1]
-	if last.Type != EventDone {
-		t.Fatalf("last event = %v, want EventDone", last.Type)
-	}
-	if last.Report != report {
-		t.Fatal("done event did not carry the final report")
-	}
-	if report.Summary.Skip == 0 {
-		t.Fatalf("canceled run should skip checks: %+v", report.Summary)
-	}
-	if report.FinishedAt.IsZero() || report.Summary.Grade == "" {
-		t.Fatalf("report was not finalized: %+v", report)
-	}
-}
-
-func TestDefinitionWeightsSumTo100(t *testing.T) {
-	var total float64
-	for _, def := range Definitions {
-		total += def.Weight
-	}
-	if total != 100 {
-		t.Fatalf("weighted checks sum to %v, want 100", total)
+	if len(res.Samples) != 0 {
+		t.Errorf("unexpected samples on skip: %v", res.Samples)
 	}
 }

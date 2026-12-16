@@ -89,7 +89,7 @@ func TestFinalizeWeightsAndCounts(t *testing.T) {
 	if report.Summary.Score != round1(want) {
 		t.Fatalf("score = %v, want %v", report.Summary.Score, round1(want))
 	}
-	if report.Summary.Fail != 1 || report.Summary.Pass != 6 || report.Summary.Skip != 5 {
+	if report.Summary.Fail != 1 || report.Summary.Pass != 6 || report.Summary.Skip != 6 {
 		t.Fatalf("unexpected counts: %+v", report.Summary)
 	}
 	if len(report.Summary.Issues) != 1 {

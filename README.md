@@ -6,7 +6,8 @@
 walking the full path from your network interface to real HTTPS payloads. It
 measures the local link and Wi-Fi association, the first-hop gateway, DNS
 resolvers, latency and loss, TCP/TLS reachability, HTTP and captive portals,
-IPv6, download/upload speed, bufferbloat, and wireless link stability. It then
+IPv6, download/upload speed, bufferbloat, wireless link stability, and the
+hop-by-hop route with path MTU. It then
 scores every stage, attributes failures to the most likely layer, and can watch
 a flaky connection over time or diff two saved reports.
 
@@ -66,10 +67,15 @@ uplink compare before.json after.json               # diff two saved reports
 | Upload | Speed | 10 | Sustained upload throughput |
 | Bufferbloat | Quality | 5 | Latency increase under download **and** upload saturation |
 | Link stability | Stability | – | Background 1 s monitor: band switches, roaming, channel changes, correlated latency spikes, adapter errors, WLAN events |
+| Route & path | Network | – | System `traceroute`/`tracert` to 1.1.1.1 (hop count, silent hops, where probe loss starts) and path MTU via binary search with DF pings |
 
 Checks run **one at a time** so measurements do not compete with each other.
 The background link monitor keeps sampling the first hop and the wireless
 association throughout the whole run, including during the speed tests.
+The route trace runs last, after all measurement checks, because TTL probes and
+ICMP replies would otherwise disturb DNS and latency samples; `--quick` skips
+the hop trace (which costs about a second per hop on Windows) and still
+measures the path MTU.
 
 ## Wi-Fi, first hop, and likely cause
 
@@ -225,8 +231,8 @@ DNS 15 · latency 20 · TCP 15 · TLS 10 · web 10 · download 15 · upload 10 �
 | D | 50–59 |
 | F | below 50 |
 
-Local link, Wi-Fi link, IPv6 and link stability are reported but not weighted,
-so a network without IPv6 — or a wired one — is not punished. If a check is
+Local link, Wi-Fi link, IPv6, link stability and route & path are reported but
+not weighted, so a network without IPv6 — or a wired one — is not punished. If a check is
 skipped (for example, no IPv6 address), it is excluded from the average instead
 of scored as zero.
 
@@ -307,7 +313,7 @@ An interrupted dashboard run also exits `0` because no verdict was produced.
     "verdict": "Your internet connection is healthy end to end.",
     "cause": "healthy",
     "evidence": ["Gateway 192.168.1.1: 0% loss, 2.1 ms avg, 0.6 ms jitter (icmp)"],
-    "pass": 12,
+    "pass": 13,
     "warn": 0,
     "fail": 0,
     "skip": 0,
@@ -338,6 +344,7 @@ internal/check/    Portable measurement engine
   web.go           Captive-portal probes and public egress trace
   speed.go         Download/upload throughput and loaded latency
   stability.go     Link stability verdict from the monitor and OS event logs
+  route.go         Traceroute/tracert parsing, loss localisation, DF-ping PMTU
   soak.go          Long-running stability watch and worst-window analysis
   stats.go         Summaries and score curves
   run.go           Orchestration, scoring, diagnosis, grade, verdict
@@ -391,13 +398,15 @@ go build -ldflags "-X main.version=0.1.0 -X uplink/internal/check.Version=0.1.0"
 The suite covers statistics and scoring bounds, grade thresholds, weighted
 aggregation, trace parsing, portal classification, profile validation, cause
 attribution, soak aggregation and worst-window selection, report comparison,
-and a TUI layout smoke test that renders every check selection at eight terminal
+traceroute/tracert parsing with localized fixtures, loss-prefix analysis,
+PMTU result interpretation, and a TUI layout smoke test that renders every check selection at eight terminal
 sizes, asserting no line exceeds the width or height.
 
 Parser output is tested against golden fixtures for localized `netsh wlan`
 (en-US, pt-BR, fr-FR, de-DE), Windows `route print`, macOS `netstat`/`airport`/
-`system_profiler`, Linux `ip route`/`iw`/`/proc/net/wireless`, and localized
-`ping` output. When reporting a parser bug, attach the raw command output.
+`system_profiler`, Linux `ip route`/`iw`/`/proc/net/wireless`, localized
+`ping` output, and Windows/Unix `tracert`/`traceroute` output. When reporting
+a parser bug, attach the raw command output.
 
 ## Limitations
 
@@ -417,6 +426,11 @@ Parser output is tested against golden fixtures for localized `netsh wlan`
   degrades to skipped or partial metrics rather than failing the run.
 * First-hop ICMP uses the system `ping` with a short timeout; if it is blocked,
   a TCP probe to a closed port is used and reported as the probe source.
+* The route & path check and the path MTU search rely on the system
+  `traceroute`/`tracert` and `ping` tools (`-f`/`-D`/`-M do` DF flag). Where the
+  tool is missing or ICMP is filtered, the hop trace or MTU is reported as not
+  measured rather than failing the run; a low path MTU or loss that reaches
+  the destination produces a `WARN` with the hop where the loss starts.
 * Soak mode is plain/JSON only and keeps its sample timeline bounded (2000
   points) so long watches do not grow the report without limit.
 * Transferring 25–75 MB consumes metered data. Use `--quick` on mobile links.

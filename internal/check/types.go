@@ -72,6 +72,7 @@ const (
 	CheckUpload      = "upload"
 	CheckBufferbloat = "bufferbloat"
 	CheckStability   = "stability"
+	CheckRoute       = "route"
 )
 
 // Def describes a check shown in the UI.
@@ -97,6 +98,7 @@ var Definitions = []Def{
 	{CheckUpload, "Upload", "Speed", "Sustained upload throughput", 10},
 	{CheckBufferbloat, "Bufferbloat", "Quality", "Latency increase while the link is saturated", 5},
 	{CheckStability, "Link stability", "Stability", "Band switches, roaming, adapter errors and WLAN events", 0},
+	{CheckRoute, "Route & path", "Network", "Hop-by-hop trace, loss location and path MTU", 0},
 }
 
 // Definition returns the definition for an ID.
@@ -312,6 +314,11 @@ type Options struct {
 	Interface string
 	// WiFi is true when the active path is wireless.
 	WiFi bool
+	// MTU is the MTU of the interface carrying the default route.
+	MTU int
+	// Trace enables the hop-by-hop route trace (disabled in the quick profile
+	// because tracert spends about a second per hop).
+	Trace bool
 	// IPv6Addrs are the global IPv6 addresses on the default-route interface.
 	IPv6Addrs []string
 }

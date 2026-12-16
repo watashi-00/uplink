@@ -199,6 +199,7 @@ func Run(ctx context.Context, opts Options, emit func(Event)) *Report {
 	opts.Gateway = info.Gateway
 	opts.WiFi = info.WiFi != nil
 	opts.IPv6Addrs = info.IPv6
+	opts.MTU = info.MTU
 	finish(linkRes)
 
 	if ctx.Err() != nil {
@@ -311,6 +312,13 @@ func Run(ctx context.Context, opts Options, emit func(Event)) *Report {
 		finish(runStability(opts, report.StartedAt, samples, events, <-baselineCounters, emit))
 	} else {
 		skipped(CheckStability)
+	}
+
+	if ctx.Err() == nil {
+		start(CheckRoute)
+		finish(runRoute(ctx, opts, nil, emit))
+	} else {
+		skipped(CheckRoute)
 	}
 
 	return complete()

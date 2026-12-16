@@ -24,6 +24,7 @@ func Build(profile string, samples int, timeout time.Duration, downloadMB, uploa
 		UploadBytes:   5 << 20,
 		Domains:       check.DefaultDomains,
 		Resolvers:     check.DefaultResolvers,
+		Trace:         true,
 	}
 
 	switch profile {
@@ -34,6 +35,7 @@ func Build(profile string, samples int, timeout time.Duration, downloadMB, uploa
 		opts.UploadBytes = 2 << 20
 		opts.Domains = check.DefaultDomains[:4]
 		opts.Resolvers = []string{"system", "1.1.1.1"}
+		opts.Trace = false
 	case ProfileFull:
 		opts.Samples = 40
 		opts.Timeout = 8 * time.Second

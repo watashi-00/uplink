@@ -171,6 +171,8 @@ uplink --no-color --plain
 | `--no-color` | Disable ANSI colors (also honors `NO_COLOR`) |
 | `--watch DURATION` | Soak mode: keep probing for this long (for example `30m`) |
 | `--interval DURATION` | Pause between soak rounds (default `5s`, minimum `200ms`) |
+| `--trace` | Force the hop-by-hop route trace (default: on except in `--quick`) |
+| `--no-trace` | Skip the hop-by-hop route trace; path MTU is still measured |
 
 `uplink compare [--json] BEFORE.json AFTER.json` and `uplink version` are
 subcommands.
@@ -387,6 +389,9 @@ make snapshot    # local GoReleaser snapshot
 Pushing a `v*` tag runs `.github/workflows/release.yml`, tests the tree and
 publishes GoReleaser archives (Linux/macOS amd64+arm64, Windows amd64) with
 checksums. Dependabot keeps Go modules and GitHub Actions current.
+`.github/workflows/smoke.yml` runs a non-blocking live quick probe on macOS,
+Linux and Windows weekly or on demand and uploads the text/JSON reports as
+artifacts, so real runtime regressions on each OS are visible over time.
 
 Without make:
 

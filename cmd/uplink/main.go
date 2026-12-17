@@ -36,6 +36,8 @@ var (
 	flagSave       string
 	flagWatch      time.Duration
 	flagInterval   time.Duration
+	flagTrace      bool
+	flagNoTrace    bool
 
 	exitCode int
 )
@@ -103,6 +105,8 @@ func newRootCommand() *cobra.Command {
 	flags.StringVar(&flagSave, "save", "", "write the JSON report to this path when the run ends")
 	flags.DurationVar(&flagWatch, "watch", 0, "soak mode: keep probing for this long (e.g. 30m) and summarise stability")
 	flags.DurationVar(&flagInterval, "interval", 5*time.Second, "pause between probe rounds in --watch mode")
+	flags.BoolVar(&flagTrace, "trace", false, "force the hop-by-hop route trace (default: on except in --quick)")
+	flags.BoolVar(&flagNoTrace, "no-trace", false, "skip the hop-by-hop route trace (path MTU is still measured)")
 
 	root.AddCommand(&cobra.Command{
 		Use:   "version",
@@ -198,6 +202,9 @@ func run(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
+	if err := applyTraceFlags(&opts); err != nil {
+		return err
+	}
 
 	if flagNoColor || os.Getenv("NO_COLOR") != "" {
 		lipgloss.SetColorProfile(termenv.Ascii)
@@ -285,6 +292,19 @@ func run(cmd *cobra.Command, _ []string) error {
 
 	if report.Summary.Fail > 0 {
 		exitCode = 1
+	}
+	return nil
+}
+
+func applyTraceFlags(opts *check.Options) error {
+	if flagTrace && flagNoTrace {
+		return fmt.Errorf("--trace and --no-trace cannot be combined")
+	}
+	if flagTrace {
+		opts.Trace = true
+	}
+	if flagNoTrace {
+		opts.Trace = false
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package check
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -61,6 +62,18 @@ func TestGrade(t *testing.T) {
 		if got := Grade(score); got != want {
 			t.Fatalf("Grade(%v) = %v, want %v", score, got, want)
 		}
+	}
+}
+
+func TestVerdictReflectsFailuresAndWarnings(t *testing.T) {
+	if got := verdict(96, 0, 0); !strings.Contains(got, "healthy end to end") {
+		t.Errorf("clean verdict = %q", got)
+	}
+	if got := verdict(96, 1, 0); !strings.Contains(got, "minor findings") {
+		t.Errorf("warning verdict = %q", got)
+	}
+	if got := verdict(96, 0, 1); !strings.Contains(got, "failed") {
+		t.Errorf("failure verdict = %q", got)
 	}
 }
 

@@ -238,7 +238,10 @@ func Run(ctx context.Context, opts Options, emit func(Event)) *Report {
 		report.Gateway = gateway
 		finish(lat)
 		idle = Summarize(lat.Samples, 0)
-		if lat.Status == StatusFail {
+		if lat.Status == StatusFail && idle.Recv < 4 {
+			// A failing latency check with almost no replies cannot anchor a
+			// bufferbloat comparison, but a degraded link with enough samples
+			// still benefits from the relative loaded-latency measurement.
 			idle = Stats{}
 		}
 	} else {
@@ -316,7 +319,7 @@ func Run(ctx context.Context, opts Options, emit func(Event)) *Report {
 
 	if ctx.Err() == nil {
 		start(CheckRoute)
-		finish(runRoute(ctx, opts, nil, emit))
+		finish(runRoute(ctx, opts, emit))
 	} else {
 		skipped(CheckRoute)
 	}
@@ -356,7 +359,7 @@ func finalize(report *Report) *Report {
 		report.Summary.Score = round1(weighted / weights)
 	}
 	report.Summary.Grade = Grade(report.Summary.Score)
-	report.Summary.Verdict = verdict(report.Summary.Score)
+	report.Summary.Verdict = verdict(report.Summary.Score, report.Summary.Warn, report.Summary.Fail)
 	report.Summary.Cause, report.Summary.Evidence = diagnose(report, byID)
 
 	sort.SliceStable(issues, func(i, j int) bool {
@@ -542,8 +545,14 @@ func Grade(score float64) string {
 	}
 }
 
-func verdict(score float64) string {
+func verdict(score float64, warn, fail int) string {
 	switch {
+	case fail > 0 && score >= 80:
+		return "The connection mostly works, but at least one check failed."
+	case fail > 0 && score >= 65:
+		return "The connection works but shows noticeable quality issues and at least one failure."
+	case score >= 90 && warn > 0:
+		return "The connection is healthy, with minor findings worth a look."
 	case score >= 90:
 		return "Your internet connection is healthy end to end."
 	case score >= 80:

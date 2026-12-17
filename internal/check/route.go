@@ -257,9 +257,10 @@ func hopLabel(h routeHop) string {
 }
 
 // runRoute reports hop-by-hop reachability and the path MTU. It is
-// informational and has no weight. traceCh delivers the background trace
-// result; it may be nil or deliver nil when no traceroute tool is available.
-func runRoute(ctx context.Context, opts Options, traceCh <-chan []routeHop, emit func(Event)) Result {
+// informational and has no weight. The hop trace runs only when opts.Trace is
+// set, after all measurement checks, because TTL probes and ICMP replies can
+// disturb DNS and latency samples.
+func runRoute(ctx context.Context, opts Options, emit func(Event)) Result {
 	started := time.Now()
 	emit(Event{Type: EventProgress, ID: CheckRoute, Progress: 0.15, Note: "Measuring path MTU with DF pings"})
 
@@ -270,13 +271,7 @@ func runRoute(ctx context.Context, opts Options, traceCh <-chan []routeHop, emit
 	pmtu, pmtuOK, pmtuHost := discoverPMTU(ctx, mtu)
 
 	var hops []routeHop
-	if traceCh != nil {
-		emit(Event{Type: EventProgress, ID: CheckRoute, Progress: 0.55, Note: "Collecting route trace"})
-		select {
-		case hops = <-traceCh:
-		case <-ctx.Done():
-		}
-	} else if opts.Trace && ctx.Err() == nil {
+	if opts.Trace && ctx.Err() == nil {
 		// Run the hop trace after every measurement check, never concurrently:
 		// TTL probes and ICMP replies can disturb DNS and latency samples.
 		emit(Event{Type: EventProgress, ID: CheckRoute, Progress: 0.55, Note: "Tracing route to " + routeTarget})

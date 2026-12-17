@@ -2,6 +2,11 @@
 
 **End-to-end internet validation with a live terminal dashboard.**
 
+[![CI](https://github.com/watashi-00/uplink/actions/workflows/ci.yml/badge.svg)](https://github.com/watashi-00/uplink/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/watashi-00/uplink)](https://github.com/watashi-00/uplink/releases)
+[![Go](https://img.shields.io/github/go-mod/go-version/watashi-00/uplink)](go.mod)
+[![License](https://img.shields.io/github/license/watashi-00/uplink)](LICENSE)
+
 `uplink` answers a simple question — *does this connection actually work?* — by
 walking the full path from your network interface to real HTTPS payloads. It
 measures the local link and Wi-Fi association, the first-hop gateway, DNS
@@ -49,6 +54,7 @@ uplink --json > report.json    # machine-readable report
 uplink --save report.json      # dashboard or plain mode, write JSON at the end
 uplink --watch 30m --interval 5s --save soak.json   # long-running stability watch
 uplink compare before.json after.json               # diff two saved reports
+uplink completion zsh > ~/.zsh/completions/_uplink  # shell completion (bash, zsh, fish, powershell)
 ```
 
 ## What it checks
@@ -378,6 +384,10 @@ make install     # go install ./cmd/uplink
 make snapshot    # local GoReleaser snapshot
 ```
 
+Pushing a `v*` tag runs `.github/workflows/release.yml`, tests the tree and
+publishes GoReleaser archives (Linux/macOS amd64+arm64, Windows amd64) with
+checksums. Dependabot keeps Go modules and GitHub Actions current.
+
 Without make:
 
 ```console
@@ -400,7 +410,8 @@ aggregation, trace parsing, portal classification, profile validation, cause
 attribution, soak aggregation and worst-window selection, report comparison,
 traceroute/tracert parsing with localized fixtures, loss-prefix analysis,
 PMTU result interpretation, and a TUI layout smoke test that renders every check selection at eight terminal
-sizes, asserting no line exceeds the width or height.
+sizes, asserting no line exceeds the width or height. CI also runs the suite
+with the race detector on Linux.
 
 Parser output is tested against golden fixtures for localized `netsh wlan`
 (en-US, pt-BR, fr-FR, de-DE), Windows `route print`, macOS `netstat`/`airport`/

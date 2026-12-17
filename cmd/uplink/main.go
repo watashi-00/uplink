@@ -78,6 +78,7 @@ func newRootCommand() *cobra.Command {
 			"  uplink --plain --save report.json",
 			"  uplink --watch 30m --interval 5s --save soak.json",
 			"  uplink compare baseline.json current.json",
+			"  uplink completion zsh > ~/.zsh/completions/_uplink",
 		}, "\n"),
 		Version:       version,
 		SilenceUsage:  true,
@@ -114,8 +115,34 @@ func newRootCommand() *cobra.Command {
 	})
 
 	root.AddCommand(newCompareCommand())
+	root.AddCommand(newCompletionCommand(root))
 
 	return root
+}
+
+func newCompletionCommand(root *cobra.Command) *cobra.Command {
+	return &cobra.Command{
+		Use:       "completion [bash|zsh|fish|powershell]",
+		Short:     "Generate a shell completion script",
+		Long:      "Prints a completion script for the requested shell to stdout.",
+		Args:      cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs),
+		ValidArgs: []string{"bash", "zsh", "fish", "powershell"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			switch args[0] {
+			case "bash":
+				return root.GenBashCompletion(out)
+			case "zsh":
+				return root.GenZshCompletion(out)
+			case "fish":
+				return root.GenFishCompletion(out, true)
+			case "powershell":
+				return root.GenPowerShellCompletionWithDesc(out)
+			default:
+				return fmt.Errorf("unsupported shell %q", args[0])
+			}
+		},
+	}
 }
 
 func newCompareCommand() *cobra.Command {
